@@ -25,6 +25,9 @@ from typing import Any, Mapping, Sequence
 
 
 PACKAGE = "csilctl"
+REPOSITORY = "catalystcommunity/csilctl"
+VCSSTAR_URL = f"https://vcsstar.catalystsquad.com/{REPOSITORY}.git"
+GITHUB_URL = f"https://github.com/{REPOSITORY}.git"
 RELEASE_TAG = re.compile(
     r"^csilctl/v(?P<version>"
     r"(?:0|[1-9][0-9]*)\."
@@ -254,7 +257,7 @@ def _semver_tags_binary(root: Path) -> Path:
 
 def _semver_tags(root: Path, *, dry_run: bool) -> dict:
     binary = _semver_tags_binary(root)
-    args = [str(binary), "run", "--output_json"]
+    args = [str(binary), "run", "--output_json", "--branch=", "--atomic"]
     if dry_run:
         args.append("--dry_run")
     result = _run(args, cwd=root, capture=True)
@@ -338,14 +341,43 @@ def _release_notes(metadata: Mapping[str, Any]) -> str:
     return "\n".join(note for note in package_notes if isinstance(note, str))
 
 
+def _verify_checkout(root: Path) -> str:
+    for flags in ((), ("--push",)):
+        urls = _run(("git", "remote", "get-url", *flags, "--all", "origin"), cwd=root, capture=True)
+        if urls.stdout.splitlines() != [VCSSTAR_URL]:
+            raise RuntimeError("The release requires the csilctl VCSStar origin")
+    if os.environ.get("REACTORCIDE_CI_SOURCE_URL") != VCSSTAR_URL:
+        raise RuntimeError("The trusted CI checkout must use csilctl on VCSStar")
+    sha = _run(("git", "rev-parse", "HEAD"), cwd=root, capture=True).stdout.strip()
+    if sha != os.environ.get("REACTORCIDE_SHA"):
+        raise RuntimeError("The checkout differs from the evaluated merge commit")
+    main = _run(("git", "ls-remote", "--refs", "origin", "refs/heads/main"), cwd=root, capture=True)
+    if main.stdout.split() != [sha, "refs/heads/main"]:
+        raise RuntimeError("VCSStar main moved since this merge was evaluated")
+    return sha
+
+
+def _wait_for_mirrored_tag(root: Path, tag: str, sha: str) -> None:
+    ref = f"refs/tags/{tag}"
+    deadline = time.monotonic() + 900
+    while True:
+        result = _run(("git", "ls-remote", "--refs", GITHUB_URL, ref), cwd=root, capture=True)
+        if result.stdout.split() == [sha, ref]:
+            return
+        if result.stdout.strip():
+            raise RuntimeError(f"GitHub tag {tag} points to a different commit")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"GitHub has not mirrored {tag} yet")
+        time.sleep(15)
+
+
 def main() -> None:
     root = Path.cwd()
-    repository = os.environ.get("REACTORCIDE_REPO", "catalystcommunity/csilctl")
     token = os.environ.get("GITHUB_PAT")
-    if not token:
-        raise RuntimeError("GITHUB_PAT is required to publish a release")
-
-    _run(("git", "fetch", "--tags", "--force"), cwd=root)
+    if not token or not os.environ.get("VCSSTAR_GIT_TOKEN"):
+        raise RuntimeError("The release needs both VCSStar tag and GitHub asset credentials")
+    sha = _verify_checkout(root)
+    _run(("git", "fetch", "origin", "--tags", "--force"), cwd=root)
 
     preview = _semver_tags(root, dry_run=True)
     published = preview.get("New_release_published")
@@ -362,33 +394,20 @@ def main() -> None:
 
     artifacts = _build_release_artifacts(root, version)
 
-    _run(
-        (
-            "git",
-            "remote",
-            "set-url",
-            "origin",
-            f"https://x-access-token:{token}@github.com/{repository}.git",
-        ),
-        cwd=root,
-    )
-    try:
-        actual = _semver_tags(root, dry_run=False)
-    finally:
-        _run(
-            (
-                "git",
-                "remote",
-                "set-url",
-                "origin",
-                f"https://github.com/{repository}.git",
-            ),
-            cwd=root,
-        )
+    _verify_checkout(root)
+    # Git reads this helper only for the csilctl repository. The secret stays
+    # in the job environment and never becomes part of a command or remote URL.
+    helper_key = f"credential.{VCSSTAR_URL}.helper"
+    _run(("git", "config", "--local", f"credential.{VCSSTAR_URL}.useHttpPath", "true"), cwd=root)
+    _run(("git", "config", "--local", "--replace-all", helper_key, ""), cwd=root)
+    _run(("git", "config", "--local", "--add", helper_key,
+          """!f() { if test "$1" = get; then printf 'username=git\\npassword=%s\\n' "$VCSSTAR_GIT_TOKEN"; fi; }; f"""), cwd=root)
+    actual = _semver_tags(root, dry_run=False)
     if actual.get("New_release_git_tag") != tag:
         raise RuntimeError("semver-tags pushed a different tag than the preview")
 
-    release = _create_github_release(token, repository, tag, notes)
+    _wait_for_mirrored_tag(root, tag, sha)
+    release = _create_github_release(token, REPOSITORY, tag, notes)
     _upload_release_artifacts(token, release, artifacts)
     print(f"Published csilctl {tag}", flush=True)
 
