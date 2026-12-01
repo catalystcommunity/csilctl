@@ -3,7 +3,7 @@ description: "On merge to main: semver-tag csilctl, cross-build the CLI, and pub
 job:
   image: containers.catalystsquad.com/public/reactorcide/runnerbase:dev
   command: "python3 .reactorcide/jobs/scripts/release.py"
-  timeout: 1800
+  timeout: 3600
   priority: 15
   working_dir: /job/src
   disable_run_local: true
@@ -12,4 +12,5 @@ job:
   run_as:
     user: root
 environment:
+  VCSSTAR_GIT_TOKEN: "${secret:catalystcommunity/csilctl/release:git}"
   GITHUB_PAT: "${secret:catalystcommunity/ci:githubpat}"

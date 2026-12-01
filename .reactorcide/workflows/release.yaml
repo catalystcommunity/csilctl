@@ -3,7 +3,7 @@ name: csilctl Release
 description: "On merge to main: semver-tag csilctl, cross-build the CLI, and publish a GitHub release."
 on:
   events:
-    - push
+    - pull_request_merged
   branches:
     - main
 jobs:
