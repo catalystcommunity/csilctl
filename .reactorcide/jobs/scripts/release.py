@@ -286,6 +286,16 @@ def _github_request(
     return json.loads(payload) if payload else {}
 
 
+def _existing_release(token: str, tag: str) -> dict | None:
+    encoded = urllib.parse.quote(tag, safe="")
+    try:
+        return _github_request("GET", f"https://api.github.com/repos/{REPOSITORY}/releases/tags/{encoded}", token)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+
+
 def _create_github_release(
     token: str,
     repository: str,
@@ -318,7 +328,10 @@ def _upload_release_artifacts(
     if not isinstance(upload_url_value, str):
         raise RuntimeError("GitHub returned an invalid release upload URL")
     upload_url = upload_url_value.split("{", 1)[0]
+    uploaded = {asset["name"] for asset in release.get("assets", []) if asset["state"] == "uploaded"}
     for artifact in sorted(artifacts.glob("*.tar.gz")):
+        if artifact.name in uploaded:
+            continue
         query = urllib.parse.urlencode({"name": artifact.name})
         _github_request(
             "POST",
@@ -381,33 +394,49 @@ def main() -> None:
 
     preview = _semver_tags(root, dry_run=True)
     published = preview.get("New_release_published")
-    if published != "true":
-        print("No new csilctl release is required.", flush=True)
-        return
+    if published == "true":
+        tag = preview.get("New_release_git_tag", "")
+    else:
+        # A previous attempt can have pushed the tag before the mirror or
+        # asset upload finished. Resume only the release for this exact HEAD.
+        tags = _run(("git", "tag", "--points-at", sha), cwd=root, capture=True).stdout.splitlines()
+        versions = [t for t in tags if RELEASE_TAG.fullmatch(t)]
+        if not versions:
+            print("No new csilctl release is required.", flush=True)
+            return
+        if len(versions) != 1:
+            raise RuntimeError("More than one csilctl version tag points to this commit")
+        tag = versions[0]
 
-    tag = preview.get("New_release_git_tag", "")
     match = RELEASE_TAG.fullmatch(tag)
     if not match:
         raise RuntimeError(f"semver-tags returned an invalid release tag: {tag}")
     version = match.group("version")
     notes = _release_notes(preview)
 
+    existing = _existing_release(token, tag)
+    expected = {f"csilctl-{version}-{platform}.tar.gz" for platform, _, _ in BUILD_TARGETS}
+    if existing and expected <= {a["name"] for a in existing["assets"] if a["state"] == "uploaded"}:
+        _wait_for_mirrored_tag(root, tag, sha)
+        print(f"All release assets for {tag} are already published.", flush=True)
+        return
     artifacts = _build_release_artifacts(root, version)
 
     _verify_checkout(root)
-    # Git reads this helper only for the csilctl repository. The secret stays
-    # in the job environment and never becomes part of a command or remote URL.
-    helper_key = f"credential.{VCSSTAR_URL}.helper"
-    _run(("git", "config", "--local", f"credential.{VCSSTAR_URL}.useHttpPath", "true"), cwd=root)
-    _run(("git", "config", "--local", "--replace-all", helper_key, ""), cwd=root)
-    _run(("git", "config", "--local", "--add", helper_key,
-          """!f() { if test "$1" = get; then printf 'username=git\\npassword=%s\\n' "$VCSSTAR_GIT_TOKEN"; fi; }; f"""), cwd=root)
-    actual = _semver_tags(root, dry_run=False)
-    if actual.get("New_release_git_tag") != tag:
-        raise RuntimeError("semver-tags pushed a different tag than the preview")
+    if published == "true":
+        # Git reads this helper only for the csilctl repository. The secret stays
+        # in the job environment and never becomes part of a command or remote URL.
+        helper_key = f"credential.{VCSSTAR_URL}.helper"
+        _run(("git", "config", "--local", f"credential.{VCSSTAR_URL}.useHttpPath", "true"), cwd=root)
+        _run(("git", "config", "--local", "--replace-all", helper_key, ""), cwd=root)
+        _run(("git", "config", "--local", "--add", helper_key,
+              """!f() { if test "$1" = get; then printf 'username=git\\npassword=%s\\n' "$VCSSTAR_GIT_TOKEN"; fi; }; f"""), cwd=root)
+        actual = _semver_tags(root, dry_run=False)
+        if actual.get("New_release_git_tag") != tag:
+            raise RuntimeError("semver-tags pushed a different tag than the preview")
 
     _wait_for_mirrored_tag(root, tag, sha)
-    release = _create_github_release(token, REPOSITORY, tag, notes)
+    release = _existing_release(token, tag) or _create_github_release(token, REPOSITORY, tag, notes)
     _upload_release_artifacts(token, release, artifacts)
     print(f"Published csilctl {tag}", flush=True)
 

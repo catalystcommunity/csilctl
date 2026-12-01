@@ -1,6 +1,6 @@
 id: csilctl-pr-test-cli
 name: csilctl Test CLI
-description: "Run the CLI test suite for pull requests touching cli/."
+description: "Run the CLI test suite for pull requests touching the CLI or its CI definitions."
 on:
   events:
     - pull_request_opened
@@ -10,6 +10,7 @@ on:
 paths:
   include:
     - "cli/**"
+    - ".reactorcide/**"
 jobs:
   test-cli:
     job_file: test-cli.yaml

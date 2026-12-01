@@ -55,6 +55,10 @@ def main() -> None:
         raise RuntimeError("REACTORCIDE_DIFF_BASE is required to validate PR commits")
 
     _ensure_diff_base_fetched(root, diff_base)
+    ancestry = _run(("git", "merge-base", "--is-ancestor", diff_base, "HEAD"), cwd=root, check=False)
+    if ancestry.returncode:
+        raise RuntimeError("Rebase the PR onto its current base before merging")
+
 
     result = _run(
         ("git", "log", f"{diff_base}..HEAD", "--pretty=format:%H%x00%s"),
